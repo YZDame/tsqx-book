@@ -283,7 +283,7 @@ tsqx -p -s 7.5cm < figures/demo.txt > figures/demo.asy
 asy -f pdf -o figures/demo figures/demo.asy
 
 # 使用本仓库批量脚本（自动注入 ldgeo.asy 主题与几何辅助函数）
-python3 scripts/build_tsqx.py work/tsqx/tsqx-handbook/figures/ --theme classic --scale standard
+python3 scripts/build_tsqx.py examples/figures/ --theme classic --scale standard
 \end{lstlisting}
   \item \textbf{内嵌 \code{asy} 环境（进阶备选）}：将去掉 \code{-p} 导言的核心 Asymptote 片段写入 \code{asy} 环境（即 \code{\textbackslash begin\{asy\}} 与 \code{\textbackslash end\{asy\}} 之间），配合本目录 \code{.latexmkrc} 依次执行 \code{XeLaTeX -> asy -> XeLaTeX}。适合图量极少、希望单文件交付的场景，但全量编译时间更长，且需在 \code{asydef} 中自行维护所需函数定义。
 \end{enumerate}

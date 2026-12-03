@@ -349,9 +349,11 @@ check_equal_dist(L, B, L, I, "LB = LI");
 check_equal_dist(L, C, L, I, "LC = LI");
 check_equal_dist(L, I, L, I_A, "LI = LI_A");
 
+filldraw(A--B--C--cycle, fill1, nullpen);
+filldraw(CP(L, I), fill2, nullpen);
 draw(unitcircle, circ);
-filldraw(CP(L, I), fill2, circ2);
-filldraw(A--B--C--cycle, fill1, given);
+draw(CP(L, I), circ2);
+draw(A--B--C--cycle, given);
 draw(B--L--C, aux);
 draw(A--I_A, key);
 draw(B--I, aux2);
@@ -379,9 +381,11 @@ I_A 290 = (2*L-I)
 !check_equal_dist(L, C, L, I, "LC = LI");
 !check_equal_dist(L, I, L, I_A, "LI = LI_A");
 
+A--B--C--cycle / fill1 / nullpen
+CP L I / fill2 / nullpen
 unitcircle / circ
-CP L I / fill2 / circ2
-A--B--C--cycle / fill1 / given
+CP L I / circ2
+A--B--C--cycle / given
 B--L--C / aux
 A--I_A / key
 B--I / aux2

@@ -357,9 +357,11 @@ check_cyclic(M_a, M_b, M_c, D, "D on nine-point circle");
 check_cyclic(M_a, M_b, M_c, E, "E on nine-point circle");
 check_cyclic(M_a, M_b, M_c, K_a, "K_a on nine-point circle");
 
+filldraw(A--B--C--cycle, fill1, nullpen);
+filldraw(circumcircle(M_a, M_b, M_c), fill2, nullpen);
 draw(circumcircle(A, B, C), circ);
-filldraw(circumcircle(M_a, M_b, M_c), fill2, key);
-filldraw(A--B--C--cycle, fill1, given);
+draw(circumcircle(M_a, M_b, M_c), key);
+draw(A--B--C--cycle, given);
 draw(A--D, aux);
 draw(B--E, aux);
 draw(C--F, aux);
@@ -403,9 +405,11 @@ N 10 = circumcenter M_a M_b M_c
 !check_cyclic(M_a, M_b, M_c, E, "E on nine-point circle");
 !check_cyclic(M_a, M_b, M_c, K_a, "K_a on nine-point circle");
 
+A--B--C--cycle / fill1 / nullpen
+circumcircle M_a M_b M_c / fill2 / nullpen
 circumcircle A B C / circ
-circumcircle M_a M_b M_c / fill2 / key
-A--B--C--cycle / fill1 / given
+circumcircle M_a M_b M_c / key
+A--B--C--cycle / given
 A--D / aux
 B--E / aux
 C--F / aux

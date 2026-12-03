@@ -352,9 +352,12 @@ pair R = IP(r12, r23);
 check_perp(O_1, O_2, point(r12, 0), point(r12, 1), "r12 perp O1O2");
 check_collinear(R, point(r31, 0), point(r31, 1), "R lies on r31");
 
-filldraw(w1, fill1, circ);
-filldraw(w2, fill2, circ2);
-filldraw(w3, fillkey, accent);
+filldraw(w1, fill1, nullpen);
+filldraw(w2, fill2, nullpen);
+filldraw(w3, fillkey, nullpen);
+draw(w1, circ);
+draw(w2, circ2);
+draw(w3, accent);
 draw(O_1--O_2--O_3--cycle, aux2);
 draw(r12, key);
 draw(r23, key);
@@ -383,9 +386,12 @@ R 15 = IP r12 r23
 !check_perp(O_1, O_2, point(r12, 0), point(r12, 1), "r12 perp O1O2");
 !check_collinear(R, point(r31, 0), point(r31, 1), "R lies on r31");
 
-w1 / fill1 / circ
-w2 / fill2 / circ2
-w3 / fillkey / accent
+w1 / fill1 / nullpen
+w2 / fill2 / nullpen
+w3 / fillkey / nullpen
+w1 / circ
+w2 / circ2
+w3 / accent
 O_1--O_2--O_3--cycle / aux2
 r12 / key
 r23 / key

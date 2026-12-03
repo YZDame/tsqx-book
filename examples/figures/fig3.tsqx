@@ -9,9 +9,11 @@ I_A 290 = (2*L-I)
 !check_equal_dist(L, C, L, I, "LC = LI");
 !check_equal_dist(L, I, L, I_A, "LI = LI_A");
 
+A--B--C--cycle / fill1 / nullpen
+CP L I / fill2 / nullpen
 unitcircle / circ
-CP L I / fill2 / circ2
-A--B--C--cycle / fill1 / given
+CP L I / circ2
+A--B--C--cycle / given
 B--L--C / aux
 A--I_A / key
 B--I / aux2

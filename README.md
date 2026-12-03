@@ -46,26 +46,10 @@ Arch Linux 用户可使用 [AUR](https://aur.archlinux.org/packages/tsqx)。
 
 `examples/` 可以直接作为示例工程使用，但你仍需先具备基础环境：`tsqx`、`asy`、`xelatex/latexmk`。
 
-```bash
-tsqx -p < examples/figures/fig1.tsqx > examples/figures/fig1.asy
-asy examples/figures/fig1.asy
-```
-
-如果你把 `examples/` 当成独立 LaTeX 项目使用，可直接：
+本仓库维护 TSQX 中文手册及其配图。安装 `tsqx`、Asymptote 和 XeLaTeX/latexmk 后，从仓库根目录运行以下命令重建手册：
 
 ```bash
-cd examples
-latexmk -pdfxe tsqx_example.tex
-```
-
-如果要批量生成：
-
-```bash
-for f in examples/figures/*.tsqx; do
-  name="$(basename "${f%.tsqx}")"
-  tsqx -p < "$f" > "examples/figures/$name.asy"
-  asy "examples/figures/$name.asy"
-done
+sh examples/build.sh
 ```
 
 ## 项目结构

@@ -31,26 +31,10 @@ Arch Linux users can also use AUR:
 
 ## Quick Start
 
-```bash
-tsqx -p < examples/figures/fig1.tsqx > examples/figures/fig1.asy
-asy examples/figures/fig1.asy
-```
-
-If you want to treat `examples/` as a standalone LaTeX project:
+From the repository root, rebuild all example figures and the handbook PDF:
 
 ```bash
-cd examples
-latexmk -pdfxe tsqx_example.tex
-```
-
-Batch build:
-
-```bash
-for f in examples/figures/*.tsqx; do
-  name="$(basename "${f%.tsqx}")"
-  tsqx -p < "$f" > "examples/figures/$name.asy"
-  asy "examples/figures/$name.asy"
-done
+sh examples/build.sh
 ```
 
 ## Repository Layout

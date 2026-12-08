@@ -10,6 +10,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import re
@@ -17,9 +19,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LDGEO = REPO_ROOT / "templates" / "tsqx" / "ldgeo.asy"
@@ -35,6 +41,7 @@ PROJECT_YAML_THEME_RE = re.compile(
     r"""^\s*tsqx_theme\s*:\s*(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))\s*(?:#.*)?$"""
 )
 PDFINFO_PAGE_SIZE_RE = re.compile(r"Page size:\s*([0-9.]+)\s*x\s*([0-9.]+)\s*pts")
+_EMITTER_LOCK = threading.Lock()
 
 
 @dataclass
@@ -47,6 +54,7 @@ class BuildResult:
     theme: str
     message: str = ""
     warnings: tuple[str, ...] = ()
+    cached: bool = False
 
 
 def discover_project_theme(source_path: Path) -> str | None:
@@ -81,7 +89,7 @@ def discover_project_theme(source_path: Path) -> str | None:
 
 
 def inline_ldgeo_into_asy(asy_source: str, ldgeo_path: Path, theme: str) -> str:
-    """Embed ldgeo.asy definitions into a standalone .asy file so it compiles anywhere."""
+    """Embed ldgeo.asy definitions into a standalone .asy file."""
     ldgeo_code = ldgeo_path.read_text(encoding="utf-8").strip()
     # Replace the auto-init call so standalone files always activate the chosen theme.
     ldgeo_code = re.sub(
@@ -91,7 +99,7 @@ def inline_ldgeo_into_asy(asy_source: str, ldgeo_path: Path, theme: str) -> str:
     )
     marker = "// --- Begin inlined ldgeo.asy (theme: " + theme + ") ---"
     end_marker = "// --- End inlined ldgeo.asy ---"
-    # Insert right after `size(...);` if present, otherwise prepend after settings lines.
+    # Insert right after `size(...);` if present, otherwise prepend.
     size_match = re.search(r"^size\([^)]*\);\s*$", asy_source, flags=re.MULTILINE)
     block = f"\n{marker}\n{ldgeo_code}\n{end_marker}\n"
     if size_match:
@@ -142,6 +150,143 @@ def resolve_tsqx_command(explicit: str | None) -> list[str]:
     return [sys.executable, "-m", "tsqx"]
 
 
+def _load_inprocess_tsqx():
+    """Import tsqx package, preferring local REPO_ROOT if available."""
+    repo_pkg = REPO_ROOT / "tsqx" / "__main__.py"
+    if repo_pkg.is_file() and str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    try:
+        import tsqx.__main__ as tsqx_mod  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return tsqx_mod
+
+
+def _transpile_tsqx(
+    source_path: Path,
+    source_text: str,
+    *,
+    size: str | None,
+    terse: bool,
+    tsqx_cmd: list[str],
+    allow_inprocess: bool = True,
+) -> tuple[bool, str, str]:
+    """Transpile TSQX to ASY, using in-process Python API when possible."""
+    can_inprocess = allow_inprocess and (
+        tsqx_cmd == [sys.executable, "-m", "tsqx"] or tsqx_cmd == ["tsqx"]
+    )
+    if can_inprocess:
+        mod = _load_inprocess_tsqx()
+        if mod is not None:
+            try:
+                effective_size = size or "8cm"
+                if hasattr(mod, "transpile"):
+                    asy_text = mod.transpile(
+                        source_text,
+                        preamble=True,
+                        size=effective_size,
+                        terse=terse,
+                    )
+                    return True, asy_text, ""
+                if hasattr(mod, "Emitter"):
+                    normalized = source_text.replace("\r\n", "\n").replace("\r", "\n")
+                    buf = io.StringIO()
+                    with _EMITTER_LOCK, redirect_stdout(buf):
+                        mod.Emitter(
+                            io.StringIO(normalized),
+                            preamble=True,
+                            size=effective_size,
+                            terse=terse,
+                        ).emit()
+                    return True, buf.getvalue(), ""
+            except Exception as exc:
+                return False, "", str(exc)
+
+    tsqx_args = [*tsqx_cmd, "-p"]
+    if size:
+        tsqx_args.extend(["-s", size])
+    if terse:
+        tsqx_args.append("-t")
+    with source_path.open("r", encoding="utf-8") as fh:
+        tsqx_proc = subprocess.run(
+            tsqx_args,
+            stdin=fh,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    if tsqx_proc.returncode != 0:
+        return False, "", tsqx_proc.stderr.strip()
+    return True, tsqx_proc.stdout, ""
+
+
+def _default_cache_dir() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / "tsqx-build"
+
+
+def _compute_input_hash(
+    source_bytes: bytes,
+    *,
+    theme: str,
+    size: str | None,
+    terse: bool,
+    standalone: bool,
+    no_pdf: bool,
+    check_png: bool,
+    ldgeo_bytes: bytes,
+    tsqx_cmd: list[str],
+    inprocess_id: str,
+) -> str:
+    h = hashlib.sha256()
+    parts = [
+        source_bytes,
+        theme.encode("utf-8"),
+        (size or "").encode("utf-8"),
+        b"1" if terse else b"0",
+        b"1" if standalone else b"0",
+        b"1" if no_pdf else b"0",
+        b"1" if check_png else b"0",
+        ldgeo_bytes,
+        "\0".join(tsqx_cmd).encode("utf-8"),
+        inprocess_id.encode("utf-8"),
+    ]
+    for part in parts:
+        h.update(len(part).to_bytes(8, "little"))
+        h.update(part)
+    return h.hexdigest()
+
+
+def _output_sig(path: Path) -> list[int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    return [st.st_size, st.st_mtime_ns]
+
+
+def _load_cache_bucket(cache_file: Path) -> dict[str, Any]:
+    if not cache_file.is_file():
+        return {}
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_cache_bucket(cache_file: Path, data: dict[str, Any]) -> None:
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(cache_file)
+    except OSError:
+        pass
+
+
 def compile_one(
     source_path: Path,
     *,
@@ -156,79 +301,178 @@ def compile_one(
     png_dir: Path | None,
     tsqx_cmd: list[str],
     asy_cmd: list[str],
-) -> BuildResult:
+    allow_inprocess_tsqx: bool = True,
+    cached_entry: dict[str, Any] | None = None,
+) -> tuple[BuildResult, dict[str, Any] | None] | BuildResult:
+    """Compile one TSQX file.
+
+    When called directly with default cached_entry=None and without caller
+    requesting cache metadata, returns BuildResult for full backwards
+    compatibility.
+    """
+    res, _ = _compile_one_impl(
+        source_path,
+        theme=theme,
+        size=size,
+        ldgeo_path=ldgeo_path,
+        output_dir=output_dir,
+        standalone=standalone,
+        no_pdf=no_pdf,
+        terse=terse,
+        check_png=check_png,
+        png_dir=png_dir,
+        tsqx_cmd=tsqx_cmd,
+        asy_cmd=asy_cmd,
+        allow_inprocess_tsqx=allow_inprocess_tsqx,
+        cached_entry=cached_entry,
+    )
+    return res
+
+
+def _compile_one_impl(
+    source_path: Path,
+    *,
+    theme: str | None,
+    size: str | None,
+    ldgeo_path: Path,
+    output_dir: Path | None,
+    standalone: bool,
+    no_pdf: bool,
+    terse: bool,
+    check_png: bool,
+    png_dir: Path | None,
+    tsqx_cmd: list[str],
+    asy_cmd: list[str],
+    allow_inprocess_tsqx: bool = True,
+    cached_entry: dict[str, Any] | None = None,
+    ldgeo_bytes_cache: bytes | None = None,
+) -> tuple[BuildResult, dict[str, Any] | None]:
     source_path = source_path.resolve()
     effective_theme = theme or discover_project_theme(source_path) or "classic"
     if effective_theme not in VALID_THEMES:
-        return BuildResult(
-            source=source_path,
-            asy_path=source_path.with_suffix(".asy"),
-            pdf_path=None,
-            png_path=None,
-            ok=False,
-            theme=effective_theme,
-            message=f"未知主题: {effective_theme}",
+        return (
+            BuildResult(
+                source=source_path,
+                asy_path=source_path.with_suffix(".asy"),
+                pdf_path=None,
+                png_path=None,
+                ok=False,
+                theme=effective_theme,
+                message=f"未知主题: {effective_theme}",
+            ),
+            None,
         )
 
     out_dir = output_dir.resolve() if output_dir else source_path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     out_asy = out_dir / f"{source_path.stem}.asy"
     out_pdf = out_dir / f"{source_path.stem}.pdf"
+    target_png_dir = png_dir.resolve() if png_dir else out_dir
+    expected_png = target_png_dir / f"{source_path.stem}.png"
     out_png: Path | None = None
     warnings: list[str] = []
 
     use_theme = effective_theme != "none"
     if use_theme and not ldgeo_path.is_file():
-        return BuildResult(
-            source=source_path,
-            asy_path=out_asy,
-            pdf_path=None,
-            png_path=None,
-            ok=False,
-            theme=effective_theme,
-            message=f"未找到 ldgeo.asy: {ldgeo_path}",
+        return (
+            BuildResult(
+                source=source_path,
+                asy_path=out_asy,
+                pdf_path=None,
+                png_path=None,
+                ok=False,
+                theme=effective_theme,
+                message=f"未找到 ldgeo.asy: {ldgeo_path}",
+            ),
+            None,
         )
 
-    tsqx_args = [*tsqx_cmd, "-p"]
-    if size:
-        tsqx_args.extend(["-s", size])
-    if terse:
-        tsqx_args.append("-t")
+    source_bytes = source_path.read_bytes()
+    ldgeo_bytes = (
+        ldgeo_bytes_cache
+        if ldgeo_bytes_cache is not None
+        else (ldgeo_path.read_bytes() if use_theme else b"")
+    )
+    mod = _load_inprocess_tsqx() if allow_inprocess_tsqx else None
+    inprocess_id = str(getattr(mod, "__file__", "")) if mod is not None else ""
+    input_hash = _compute_input_hash(
+        source_bytes,
+        theme=effective_theme,
+        size=size,
+        terse=terse,
+        standalone=standalone,
+        no_pdf=no_pdf,
+        check_png=check_png,
+        ldgeo_bytes=ldgeo_bytes,
+        tsqx_cmd=tsqx_cmd,
+        inprocess_id=inprocess_id,
+    )
+
+    if cached_entry and cached_entry.get("input_hash") == input_hash:
+        sigs = cached_entry.get("outputs", {})
+        expected_files: list[tuple[str, Path]] = [("asy", out_asy)]
+        if not no_pdf:
+            expected_files.append(("pdf", out_pdf))
+            if check_png and "png" in sigs:
+                expected_files.append(("png", expected_png))
+        if all(_output_sig(p) == sigs.get(k) for k, p in expected_files):
+            return (
+                BuildResult(
+                    source=source_path,
+                    asy_path=out_asy,
+                    pdf_path=None if no_pdf else out_pdf,
+                    png_path=expected_png
+                    if (check_png and not no_pdf and "png" in sigs)
+                    else None,
+                    ok=True,
+                    theme=effective_theme,
+                    warnings=tuple(cached_entry.get("warnings", ())),
+                    cached=True,
+                ),
+                cached_entry,
+            )
+
+    source_text = source_bytes.decode("utf-8")
 
     with TemporaryDirectory(prefix=f".{source_path.stem}-tsqx-", dir=out_dir) as tmp:
         staging = Path(tmp)
         staged_asy = staging / f"{source_path.stem}.asy"
         staged_pdf = staging / f"{source_path.stem}.pdf"
 
-        with source_path.open("r", encoding="utf-8") as fh:
-            tsqx_proc = subprocess.run(
-                tsqx_args,
-                stdin=fh,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-        if tsqx_proc.returncode != 0:
-            return BuildResult(
-                source=source_path,
-                asy_path=out_asy,
-                pdf_path=None,
-                png_path=None,
-                ok=False,
-                theme=effective_theme,
-                message=f"tsqx 转换失败: {tsqx_proc.stderr.strip()}",
+        ok_tsqx, asy_text, err_tsqx = _transpile_tsqx(
+            source_path,
+            source_text,
+            size=size,
+            terse=terse,
+            tsqx_cmd=tsqx_cmd,
+            allow_inprocess=allow_inprocess_tsqx,
+        )
+        if not ok_tsqx:
+            return (
+                BuildResult(
+                    source=source_path,
+                    asy_path=out_asy,
+                    pdf_path=None,
+                    png_path=None,
+                    ok=False,
+                    theme=effective_theme,
+                    message=f"tsqx 转换失败: {err_tsqx}",
+                ),
+                None,
             )
 
-        asy_text = tsqx_proc.stdout
         if not asy_text.strip():
-            return BuildResult(
-                source=source_path,
-                asy_path=out_asy,
-                pdf_path=None,
-                png_path=None,
-                ok=False,
-                theme=effective_theme,
-                message="tsqx 输出为空。",
+            return (
+                BuildResult(
+                    source=source_path,
+                    asy_path=out_asy,
+                    pdf_path=None,
+                    png_path=None,
+                    ok=False,
+                    theme=effective_theme,
+                    message="tsqx 输出为空。",
+                ),
+                None,
             )
 
         if use_theme and standalone:
@@ -262,35 +506,44 @@ def compile_one(
             )
             if asy_proc.returncode != 0:
                 detail = (asy_proc.stderr or asy_proc.stdout).strip()
-                return BuildResult(
-                    source=source_path,
-                    asy_path=out_asy,
-                    pdf_path=None,
-                    png_path=None,
-                    ok=False,
-                    theme=effective_theme,
-                    message=f"asy 编译失败:\n{detail}",
-                )
-            if not staged_pdf.is_file() or staged_pdf.stat().st_size == 0:
-                return BuildResult(
-                    source=source_path,
-                    asy_path=out_asy,
-                    pdf_path=None,
-                    png_path=None,
-                    ok=False,
-                    theme=effective_theme,
-                    message="asy 返回成功但未产生非空 PDF。",
-                )
-            with staged_pdf.open("rb") as pf:
-                if pf.read(5) != b"%PDF-":
-                    return BuildResult(
+                return (
+                    BuildResult(
                         source=source_path,
                         asy_path=out_asy,
                         pdf_path=None,
                         png_path=None,
                         ok=False,
                         theme=effective_theme,
-                        message="生成文件缺少 %PDF- 文件头。",
+                        message=f"asy 编译失败:\n{detail}",
+                    ),
+                    None,
+                )
+            if not staged_pdf.is_file() or staged_pdf.stat().st_size == 0:
+                return (
+                    BuildResult(
+                        source=source_path,
+                        asy_path=out_asy,
+                        pdf_path=None,
+                        png_path=None,
+                        ok=False,
+                        theme=effective_theme,
+                        message="asy 返回成功但未产生非空 PDF。",
+                    ),
+                    None,
+                )
+            with staged_pdf.open("rb") as pf:
+                if pf.read(5) != b"%PDF-":
+                    return (
+                        BuildResult(
+                            source=source_path,
+                            asy_path=out_asy,
+                            pdf_path=None,
+                            png_path=None,
+                            ok=False,
+                            theme=effective_theme,
+                            message="生成文件缺少 %PDF- 文件头。",
+                        ),
+                        None,
                     )
             warnings.extend(inspect_pdf_geometry(staged_pdf))
             staged_pdf.replace(out_pdf)
@@ -301,7 +554,6 @@ def compile_one(
         if shutil.which("pdftoppm") is None:
             warnings.append("未找到 pdftoppm，跳过 PNG 渲染检查。")
         else:
-            target_png_dir = png_dir.resolve() if png_dir else out_dir
             target_png_dir.mkdir(parents=True, exist_ok=True)
             png_base = target_png_dir / source_path.stem
             png_proc = subprocess.run(
@@ -323,14 +575,31 @@ def compile_one(
             else:
                 out_png = png_base.with_suffix(".png")
 
-    return BuildResult(
-        source=source_path,
-        asy_path=out_asy,
-        pdf_path=None if no_pdf else out_pdf,
-        png_path=out_png,
-        ok=True,
-        theme=effective_theme,
-        warnings=tuple(warnings),
+    outputs: dict[str, Any] = {}
+    if sig := _output_sig(out_asy):
+        outputs["asy"] = sig
+    if not no_pdf and (sig := _output_sig(out_pdf)):
+        outputs["pdf"] = sig
+    if out_png is not None and (sig := _output_sig(out_png)):
+        outputs["png"] = sig
+
+    new_cache_entry = {
+        "input_hash": input_hash,
+        "outputs": outputs,
+        "warnings": warnings,
+    }
+    return (
+        BuildResult(
+            source=source_path,
+            asy_path=out_asy,
+            pdf_path=None if no_pdf else out_pdf,
+            png_path=out_png,
+            ok=True,
+            theme=effective_theme,
+            warnings=tuple(warnings),
+            cached=False,
+        ),
+        new_cache_entry,
     )
 
 
@@ -355,7 +624,7 @@ def detect_output_collisions(
     check_png: bool,
     png_dir: Path | None,
 ) -> list[str]:
-    """Return human-readable errors if distinct sources map to the same output artifact."""
+    """Return human-readable errors if distinct sources map to the same output."""
     seen: dict[Path, Path] = {}
     collisions: list[str] = []
     resolved_out = output_dir.resolve() if output_dir else None
@@ -426,6 +695,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--png-dir", default=None, help="--check-png 的输出目录")
     parser.add_argument("--tsqx-cmd", default=None, help="自定义 tsqx 命令")
     parser.add_argument("--asy-cmd", default="asy", help="自定义 asy 命令")
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=None,
+        help="并发编译工作线程数（默认 CPU 核心数）",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="禁用内容哈希增量缓存，强制重新编译全部输入",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -440,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
 
     size = args.size or (SCALE_SIZES[args.scale] if args.scale else None)
     tsqx_cmd = resolve_tsqx_command(args.tsqx_cmd)
+    allow_inprocess = args.tsqx_cmd is None
     asy_cmd = shlex.split(args.asy_cmd)
     ldgeo_path = Path(args.ldgeo).expanduser().resolve()
     out_dir = Path(args.output_dir) if args.output_dir else None
@@ -458,10 +740,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {item}", file=sys.stderr)
         return 1
 
-    failed = 0
-    for f in files:
-        res = compile_one(
-            f,
+    use_cache = not args.no_cache
+    cache_bucket_key = hashlib.sha256(
+        str(out_dir.resolve() if out_dir else "beside-source").encode("utf-8")
+    ).hexdigest()[:16]
+    cache_file = _default_cache_dir() / f"{cache_bucket_key}.json"
+    cache_data: dict[str, Any] = _load_cache_bucket(cache_file) if use_cache else {}
+    ldgeo_bytes_cache = ldgeo_path.read_bytes() if ldgeo_path.is_file() else None
+
+    jobs = max(1, args.jobs or min(os.cpu_count() or 1, len(files)))
+
+    def run_one(src: Path) -> tuple[BuildResult, dict[str, Any] | None]:
+        cached_entry = cache_data.get(str(src.resolve())) if use_cache else None
+        return _compile_one_impl(
+            src,
             theme=args.theme,
             size=size,
             ldgeo_path=ldgeo_path,
@@ -473,17 +765,44 @@ def main(argv: list[str] | None = None) -> int:
             png_dir=png_dir,
             tsqx_cmd=tsqx_cmd,
             asy_cmd=asy_cmd,
+            allow_inprocess_tsqx=allow_inprocess,
+            cached_entry=cached_entry,
+            ldgeo_bytes_cache=ldgeo_bytes_cache,
         )
+
+    if jobs == 1 or len(files) == 1:
+        outcomes = [run_one(f) for f in files]
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            outcomes = list(pool.map(run_one, files))
+
+    failed = 0
+    cached_hits = 0
+    cache_dirty = False
+    for f, (res, new_entry) in zip(files, outcomes):
         if res.ok:
+            if res.cached:
+                cached_hits += 1
+            elif use_cache and new_entry is not None:
+                cache_data[str(f.resolve())] = new_entry
+                cache_dirty = True
             target = res.pdf_path or res.asy_path
-            print(f"[OK] ({res.theme}) {f.name} -> {target}")
+            tag = "CACHED" if res.cached else "OK"
+            print(f"[{tag}] ({res.theme}) {f.name} -> {target}")
             for w in res.warnings:
                 print(f"  [WARN] {w}", file=sys.stderr)
         else:
             failed += 1
             print(f"[FAIL] ({res.theme}) {f}: {res.message}", file=sys.stderr)
 
-    print(f"完成：{len(files) - failed}/{len(files)} 成功。")
+    if use_cache and cache_dirty:
+        _save_cache_bucket(cache_file, cache_data)
+
+    print(
+        f"完成：{len(files) - failed}/{len(files)} 成功"
+        + (f"（缓存命中 {cached_hits}）" if cached_hits else "")
+        + "。"
+    )
     return 1 if failed else 0
 
 

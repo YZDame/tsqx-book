@@ -365,38 +365,70 @@ class Emitter:
         self.parser = Parser(**args)
         self.terse = args.get("terse", False)
 
-    def emit(self):
+    def render(self) -> str:
+        out: list[str] = []
         if self.preamble:
-            print(GENERIC_PREAMBLE % self.size)
+            out.append(GENERIC_PREAMBLE % self.size)
 
-        original_raw = ""
+        original_parts: list[str] = []
         op_structs = []
         for line in self.lines:
-            original_raw += line
+            original_parts.append(line)
             for op_struct in self.parser.parse(line):
                 op_structs.append(op_struct)
 
         for op_struct in op_structs:
-            print(
+            out.append(
                 (
                     op_struct["op"].emit()
                     + (f" // {c}" if (c := op_struct["comment"].rstrip()) else "")
                 ).strip()
             )
-        print()
+        out.append("")
 
         for op_struct in op_structs:
-            if out := op_struct["op"].post_emit():
-                print(out)
+            if post := op_struct["op"].post_emit():
+                out.append(post)
 
         if not self.terse:
-            print("")
-            print(r"/* --------------------------------+")
-            print(r"| TSQX: by Evan Chen and CJ Quines |")
-            print(r"| https://github.com/vEnhance/tsqx |")
-            print(r"+----------------------------------+")
-            print(original_raw.strip())
-            print("*/")
+            original_raw = "".join(original_parts)
+            out.extend(
+                [
+                    "",
+                    r"/* --------------------------------+",
+                    r"| TSQX: by Evan Chen and CJ Quines |",
+                    r"| https://github.com/vEnhance/tsqx |",
+                    r"+----------------------------------+",
+                    original_raw.strip(),
+                    "*/",
+                ]
+            )
+        return "\n".join(out) + "\n"
+
+    def emit(self):
+        sys.stdout.write(self.render())
+
+
+def transpile(
+    source: str,
+    *,
+    preamble: bool = False,
+    size: str = "8cm",
+    soft_label: bool = False,
+    terse: bool = False,
+) -> str:
+    """Transpile TSQX source text to Asymptote code without touching sys.stdout."""
+    import io
+
+    normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    emitter = Emitter(
+        io.StringIO(normalized),
+        preamble=preamble,
+        size=size,
+        soft_label=soft_label,
+        terse=terse,
+    )
+    return emitter.render()
 
 
 def main():

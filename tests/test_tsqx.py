@@ -167,3 +167,60 @@ def test_default_conversion(capsys):
     emitter.emit()
     captured = capsys.readouterr()
     assert captured.out.strip() == TEST_OUTPUT
+
+
+def test_transpile_matches_emitter_and_avoids_stdout(capsys):
+    from tsqx import transpile
+
+    rendered = transpile(TEST_INPUT)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert rendered.strip() == TEST_OUTPUT
+
+
+def test_build_tsqx_inprocess_parallel_and_cache(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "build_tsqx.py"
+    spec = importlib.util.spec_from_file_location("tsqx_book_build_tsqx", script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    src_dir = tmp_path / "src"
+    out_dir = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+    src_dir.mkdir()
+    (src_dir / "a.tsqx").write_text(
+        "~triangle A B C\nA--B--C--cycle / given\n", encoding="utf-8"
+    )
+    (src_dir / "b.tsqx").write_text(
+        "~regular P Q R S\nP--Q--R--S--cycle / key\n", encoding="utf-8"
+    )
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+
+    # First run: cold build (no-pdf) via in-process tsqx
+    rc1 = mod.main([str(src_dir), "--no-pdf", "--output-dir", str(out_dir), "-j", "2"])
+    assert rc1 == 0
+    assert (out_dir / "a.asy").is_file()
+    assert (out_dir / "b.asy").is_file()
+
+    # Second run: must hit content cache and leave mtime untouched
+    mtime_a = (out_dir / "a.asy").stat().st_mtime_ns
+    mtime_b = (out_dir / "b.asy").stat().st_mtime_ns
+    rc2 = mod.main([str(src_dir), "--no-pdf", "--output-dir", str(out_dir), "-j", "2"])
+    assert rc2 == 0
+    assert (out_dir / "a.asy").stat().st_mtime_ns == mtime_a
+    assert (out_dir / "b.asy").stat().st_mtime_ns == mtime_b
+
+    # Mutate one source file: only mutated file rebuilds
+    (src_dir / "a.tsqx").write_text("~triangle A B C\nA--B / key\n", encoding="utf-8")
+    rc3 = mod.main([str(src_dir), "--no-pdf", "--output-dir", str(out_dir), "-j", "2"])
+    assert rc3 == 0
+    assert "key" in (out_dir / "a.asy").read_text(encoding="utf-8")
+    assert (out_dir / "a.asy").stat().st_mtime_ns != mtime_a
+    assert (out_dir / "b.asy").stat().st_mtime_ns == mtime_b

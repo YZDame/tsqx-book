@@ -150,8 +150,13 @@ def resolve_tsqx_command(explicit: str | None) -> list[str]:
     return [sys.executable, "-m", "tsqx"]
 
 
-def _load_inprocess_tsqx():
+def _load_inprocess_tsqx(tsqx_cmd: list[str], allow_inprocess: bool):
     """Import tsqx package, preferring local REPO_ROOT if available."""
+    if not allow_inprocess or tsqx_cmd not in (
+        [sys.executable, "-m", "tsqx"],
+        ["tsqx"],
+    ):
+        return None
     repo_pkg = REPO_ROOT / "tsqx" / "__main__.py"
     if repo_pkg.is_file() and str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
@@ -172,35 +177,31 @@ def _transpile_tsqx(
     allow_inprocess: bool = True,
 ) -> tuple[bool, str, str]:
     """Transpile TSQX to ASY, using in-process Python API when possible."""
-    can_inprocess = allow_inprocess and (
-        tsqx_cmd == [sys.executable, "-m", "tsqx"] or tsqx_cmd == ["tsqx"]
-    )
-    if can_inprocess:
-        mod = _load_inprocess_tsqx()
-        if mod is not None:
-            try:
-                effective_size = size or "8cm"
-                if hasattr(mod, "transpile"):
-                    asy_text = mod.transpile(
-                        source_text,
+    mod = _load_inprocess_tsqx(tsqx_cmd, allow_inprocess)
+    if mod is not None:
+        try:
+            effective_size = size or "8cm"
+            if hasattr(mod, "transpile"):
+                asy_text = mod.transpile(
+                    source_text,
+                    preamble=True,
+                    size=effective_size,
+                    terse=terse,
+                )
+                return True, asy_text, ""
+            if hasattr(mod, "Emitter"):
+                normalized = source_text.replace("\r\n", "\n").replace("\r", "\n")
+                buf = io.StringIO()
+                with _EMITTER_LOCK, redirect_stdout(buf):
+                    mod.Emitter(
+                        io.StringIO(normalized),
                         preamble=True,
                         size=effective_size,
                         terse=terse,
-                    )
-                    return True, asy_text, ""
-                if hasattr(mod, "Emitter"):
-                    normalized = source_text.replace("\r\n", "\n").replace("\r", "\n")
-                    buf = io.StringIO()
-                    with _EMITTER_LOCK, redirect_stdout(buf):
-                        mod.Emitter(
-                            io.StringIO(normalized),
-                            preamble=True,
-                            size=effective_size,
-                            terse=terse,
-                        ).emit()
-                    return True, buf.getvalue(), ""
-            except Exception as exc:
-                return False, "", str(exc)
+                    ).emit()
+                return True, buf.getvalue(), ""
+        except Exception as exc:
+            return False, "", str(exc)
 
     tsqx_args = [*tsqx_cmd, "-p"]
     if size:
@@ -225,6 +226,20 @@ def _default_cache_dir() -> Path:
     return base / "tsqx-build"
 
 
+def _inprocess_fingerprint(tsqx_cmd: list[str], allow_inprocess: bool) -> str | None:
+    """Return the compiler source digest, or None if it cannot be read."""
+    mod = _load_inprocess_tsqx(tsqx_cmd, allow_inprocess)
+    if mod is None:
+        return ""
+    module_path = getattr(mod, "__file__", None)
+    if module_path is None:
+        return None
+    try:
+        return hashlib.sha256(Path(module_path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def _compute_input_hash(
     source_bytes: bytes,
     *,
@@ -236,6 +251,7 @@ def _compute_input_hash(
     check_png: bool,
     ldgeo_bytes: bytes,
     tsqx_cmd: list[str],
+    asy_cmd: list[str],
     inprocess_id: str,
 ) -> str:
     h = hashlib.sha256()
@@ -249,6 +265,7 @@ def _compute_input_hash(
         b"1" if check_png else b"0",
         ldgeo_bytes,
         "\0".join(tsqx_cmd).encode("utf-8"),
+        "\0".join(asy_cmd if not no_pdf else []).encode("utf-8"),
         inprocess_id.encode("utf-8"),
     ]
     for part in parts:
@@ -323,6 +340,7 @@ def compile_one(
         png_dir=png_dir,
         tsqx_cmd=tsqx_cmd,
         asy_cmd=asy_cmd,
+        inprocess_id=_inprocess_fingerprint(tsqx_cmd, allow_inprocess_tsqx),
         allow_inprocess_tsqx=allow_inprocess_tsqx,
         cached_entry=cached_entry,
     )
@@ -343,6 +361,7 @@ def _compile_one_impl(
     png_dir: Path | None,
     tsqx_cmd: list[str],
     asy_cmd: list[str],
+    inprocess_id: str | None,
     allow_inprocess_tsqx: bool = True,
     cached_entry: dict[str, Any] | None = None,
     ldgeo_bytes_cache: bytes | None = None,
@@ -393,37 +412,43 @@ def _compile_one_impl(
         if ldgeo_bytes_cache is not None
         else (ldgeo_path.read_bytes() if use_theme else b"")
     )
-    mod = _load_inprocess_tsqx() if allow_inprocess_tsqx else None
-    inprocess_id = str(getattr(mod, "__file__", "")) if mod is not None else ""
-    input_hash = _compute_input_hash(
-        source_bytes,
-        theme=effective_theme,
-        size=size,
-        terse=terse,
-        standalone=standalone,
-        no_pdf=no_pdf,
-        check_png=check_png,
-        ldgeo_bytes=ldgeo_bytes,
-        tsqx_cmd=tsqx_cmd,
-        inprocess_id=inprocess_id,
-    )
+    input_hash = None
+    if inprocess_id is not None:
+        input_hash = _compute_input_hash(
+            source_bytes,
+            theme=effective_theme,
+            size=size,
+            terse=terse,
+            standalone=standalone,
+            no_pdf=no_pdf,
+            check_png=check_png,
+            ldgeo_bytes=ldgeo_bytes,
+            tsqx_cmd=tsqx_cmd,
+            asy_cmd=asy_cmd,
+            inprocess_id=inprocess_id,
+        )
 
-    if cached_entry and cached_entry.get("input_hash") == input_hash:
+    if (
+        input_hash is not None
+        and cached_entry
+        and cached_entry.get("input_hash") == input_hash
+    ):
         sigs = cached_entry.get("outputs", {})
         expected_files: list[tuple[str, Path]] = [("asy", out_asy)]
         if not no_pdf:
             expected_files.append(("pdf", out_pdf))
-            if check_png and "png" in sigs:
+            if check_png:
                 expected_files.append(("png", expected_png))
-        if all(_output_sig(p) == sigs.get(k) for k, p in expected_files):
+        if all(
+            sigs.get(kind) is not None and _output_sig(path) == sigs[kind]
+            for kind, path in expected_files
+        ):
             return (
                 BuildResult(
                     source=source_path,
                     asy_path=out_asy,
                     pdf_path=None if no_pdf else out_pdf,
-                    png_path=expected_png
-                    if (check_png and not no_pdf and "png" in sigs)
-                    else None,
+                    png_path=expected_png if check_png and not no_pdf else None,
                     ok=True,
                     theme=effective_theme,
                     warnings=tuple(cached_entry.get("warnings", ())),
@@ -573,7 +598,7 @@ def _compile_one_impl(
             if png_proc.returncode != 0:
                 warnings.append(f"pdftoppm 渲染失败: {png_proc.stderr.strip()}")
             else:
-                out_png = png_base.with_suffix(".png")
+                out_png = expected_png
 
     outputs: dict[str, Any] = {}
     if sig := _output_sig(out_asy):
@@ -599,7 +624,7 @@ def _compile_one_impl(
             warnings=tuple(warnings),
             cached=False,
         ),
-        new_cache_entry,
+        new_cache_entry if input_hash is not None else None,
     )
 
 
@@ -747,6 +772,9 @@ def main(argv: list[str] | None = None) -> int:
     cache_file = _default_cache_dir() / f"{cache_bucket_key}.json"
     cache_data: dict[str, Any] = _load_cache_bucket(cache_file) if use_cache else {}
     ldgeo_bytes_cache = ldgeo_path.read_bytes() if ldgeo_path.is_file() else None
+    inprocess_id = (
+        _inprocess_fingerprint(tsqx_cmd, allow_inprocess) if use_cache else None
+    )
 
     jobs = max(1, args.jobs or min(os.cpu_count() or 1, len(files)))
 
@@ -765,6 +793,7 @@ def main(argv: list[str] | None = None) -> int:
             png_dir=png_dir,
             tsqx_cmd=tsqx_cmd,
             asy_cmd=asy_cmd,
+            inprocess_id=inprocess_id,
             allow_inprocess_tsqx=allow_inprocess,
             cached_entry=cached_entry,
             ldgeo_bytes_cache=ldgeo_bytes_cache,

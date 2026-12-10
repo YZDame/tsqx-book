@@ -1,5 +1,12 @@
+import importlib.util
 import io
+import sys
+from pathlib import Path
+from subprocess import CompletedProcess
 
+import pytest
+
+import tsqx.__main__ as compiler
 from tsqx.__main__ import Emitter
 
 TEST_INPUT = r"""~triangle A B C
@@ -167,3 +174,145 @@ def test_default_conversion(capsys):
     emitter.emit()
     captured = capsys.readouterr()
     assert captured.out.strip() == TEST_OUTPUT
+
+
+def test_transpile_matches_emitter_and_avoids_stdout(capsys):
+    from tsqx import transpile
+
+    rendered = transpile(TEST_INPUT)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert rendered.strip() == TEST_OUTPUT
+
+
+@pytest.fixture
+def build_script(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "build_tsqx.py"
+    spec = importlib.util.spec_from_file_location("tsqx_book_build_tsqx", script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    return mod
+
+
+def test_build_tsqx_inprocess_parallel_and_cache(tmp_path, build_script):
+    mod = build_script
+    src_dir = tmp_path / "src"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    (src_dir / "a.tsqx").write_text(
+        "~triangle A B C\nA--B--C--cycle / given\n", encoding="utf-8"
+    )
+    (src_dir / "b.tsqx").write_text(
+        "~regular P Q R S\nP--Q--R--S--cycle / key\n", encoding="utf-8"
+    )
+
+    # First run: cold build (no-pdf) via in-process tsqx
+    rc1 = mod.main([str(src_dir), "--no-pdf", "--output-dir", str(out_dir), "-j", "2"])
+    assert rc1 == 0
+    assert (out_dir / "a.asy").is_file()
+    assert (out_dir / "b.asy").is_file()
+
+    # Second run: must hit content cache and leave mtime untouched
+    mtime_a = (out_dir / "a.asy").stat().st_mtime_ns
+    mtime_b = (out_dir / "b.asy").stat().st_mtime_ns
+    rc2 = mod.main([str(src_dir), "--no-pdf", "--output-dir", str(out_dir), "-j", "2"])
+    assert rc2 == 0
+    assert (out_dir / "a.asy").stat().st_mtime_ns == mtime_a
+    assert (out_dir / "b.asy").stat().st_mtime_ns == mtime_b
+
+    # Mutate one source file: only mutated file rebuilds
+    (src_dir / "a.tsqx").write_text("~triangle A B C\nA--B / key\n", encoding="utf-8")
+    rc3 = mod.main([str(src_dir), "--no-pdf", "--output-dir", str(out_dir), "-j", "2"])
+    assert rc3 == 0
+    assert "key" in (out_dir / "a.asy").read_text(encoding="utf-8")
+    assert (out_dir / "a.asy").stat().st_mtime_ns != mtime_a
+    assert (out_dir / "b.asy").stat().st_mtime_ns == mtime_b
+
+
+def test_build_tsqx_invalidates_cache_when_compiler_changes(
+    tmp_path, monkeypatch, capsys, build_script
+):
+    compiler_file = tmp_path / "__main__.py"
+    assert compiler.__file__ is not None
+    compiler_file.write_bytes(Path(compiler.__file__).read_bytes())
+    monkeypatch.setattr(compiler, "__file__", str(compiler_file))
+    source = tmp_path / "triangle.tsqx"
+    source.write_text("~triangle A B C\n", encoding="utf-8")
+    args = [str(source), "--no-pdf"]
+
+    assert build_script.main(args) == 0
+    assert "[OK]" in capsys.readouterr().out
+    assert build_script.main(args) == 0
+    assert "[CACHED]" in capsys.readouterr().out
+
+    with compiler_file.open("ab") as file:
+        file.write(b"\n# compiler update\n")
+    assert build_script.main(args) == 0
+    assert "[OK]" in capsys.readouterr().out
+
+
+@pytest.fixture
+def mock_renderers(monkeypatch, build_script):
+    renderer_calls = []
+    png_results = iter([1, 0])
+
+    def run(args, **kwargs):
+        renderer_calls.append(args)
+        if args[0] == "pdftoppm":
+            result = next(png_results)
+            if result == 0:
+                Path(f"{args[-1]}.png").write_bytes(b"mock PNG")
+            return CompletedProcess(args, result, stderr="mock error" if result else "")
+        assert args[0] in {"fake-asy", "other-asy"}
+        Path(f"{args[args.index('-o') + 1]}.pdf").write_bytes(b"%PDF-mock")
+        return CompletedProcess(args, 0)
+
+    monkeypatch.setattr(build_script.subprocess, "run", run)
+    monkeypatch.setattr(build_script.shutil, "which", lambda command: None)
+    return renderer_calls
+
+
+def test_build_tsqx_invalidates_cache_when_renderer_changes(
+    tmp_path, build_script, mock_renderers
+):
+    source = tmp_path / "triangle.tsqx"
+    source.write_text("~triangle A B C\n", encoding="utf-8")
+
+    for command in ["fake-asy", "fake-asy", "other-asy", "other-asy --flag"]:
+        assert build_script.main([str(source), "--asy-cmd", command]) == 0
+
+    assert [args[: args.index("-autoimport")] for args in mock_renderers] == [
+        ["fake-asy"],
+        ["other-asy"],
+        ["other-asy", "--flag"],
+    ]
+
+
+def test_build_tsqx_retries_uncached_png(
+    tmp_path, monkeypatch, capsys, build_script, mock_renderers
+):
+    source = tmp_path / "triangle.v2.tsqx"
+    source.write_text("~triangle A B C\n", encoding="utf-8")
+    args = [str(source), "--asy-cmd", "fake-asy", "--check-png"]
+    png_path = source.with_suffix(".png")
+
+    assert build_script.main(args) == 0
+    assert not png_path.exists()
+    assert [call[0] for call in mock_renderers] == ["fake-asy"]
+
+    monkeypatch.setattr(
+        build_script.shutil, "which", lambda cmd: cmd if cmd == "pdftoppm" else None
+    )
+    assert build_script.main(args) == 0
+    assert not png_path.exists()
+    assert build_script.main(args) == 0
+    assert png_path.is_file()
+    assert sum(call[0] == "pdftoppm" for call in mock_renderers) == 2
+
+    capsys.readouterr()
+    assert build_script.main(args) == 0
+    assert "[CACHED]" in capsys.readouterr().out
+    assert sum(call[0] == "pdftoppm" for call in mock_renderers) == 2
